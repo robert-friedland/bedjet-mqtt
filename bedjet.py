@@ -19,7 +19,7 @@ ch.setFormatter(formatter)
 logger.addHandler(ch)
 
 
-class BedJetState(TypedDict):
+class BedJetState(TypedDict, total=False):
     current_temperature: int
     target_temperature: int
     hvac_mode: str
@@ -29,74 +29,29 @@ class BedJetState(TypedDict):
     fan_pct: int
     fan_mode: str
     last_seen: datetime
-    available: str
 
 
-class BedJet():
-    _cache_reset_lock = asyncio.Lock()
-    _cache_reset_in_progress = False
-    _last_cache_reset = 0
-    CACHE_RESET_COOLDOWN = 300
+RETRY_MIN = 3
+RETRY_MAX = 60
+BLE_TIMEOUT = 20
+FIRST_STATE_TIMEOUT = 60
 
-    @classmethod
-    async def reset_bluetooth_cache(cls):
-        now = time.monotonic()
-        if now - cls._last_cache_reset < cls.CACHE_RESET_COOLDOWN:
-            logger.warning('BlueZ cache reset attempted too recently, skipping.')
-            return False
 
-        async with cls._cache_reset_lock:
-            if time.monotonic() - cls._last_cache_reset < cls.CACHE_RESET_COOLDOWN:
-                return False
-
-            logger.warning('Resetting BlueZ adapter cache...')
-            cls._cache_reset_in_progress = True
-            try:
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        'sudo', '/home/pi/bedjet-mqtt/reset_bluetooth.sh',
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    logger.error('BlueZ cache reset timed out.')
-                    return False
-                except OSError as e:
-                    logger.error(f'Could not run cache reset script: {e}')
-                    return False
-
-                if proc.returncode == 0:
-                    cls._last_cache_reset = time.monotonic()
-                    logger.info('BlueZ adapter cache cleared successfully.')
-                    return True
-                else:
-                    logger.error(f'Failed to reset BlueZ cache: {stderr.decode()}')
-                    return False
-            finally:
-                cls._cache_reset_in_progress = False
-
-    @staticmethod
-    async def discover():
-        devices = await BleakScanner.discover()
-        bedjet_devices = [
-            device for device in devices if device.name == 'BEDJET_V3']
-        return [BedJet(device) for device in bedjet_devices]
-
-    def __init__(self, device, mqtt_client=None, mqtt_topic=None):
-        self._mac = device.address.lower()
-
+class BedJet:
+    def __init__(self, mac, changed):
+        self._mac = mac.lower()
         self._state: BedJetState = BedJetState()
+        self._client = None
+        self._changed = changed
+        self._disconnected = asyncio.Event()
+        self._first_state = asyncio.Event()
+        self.ready_since = None
 
-        self._client = BleakClient(
-            device, disconnected_callback=self.on_disconnect)
-        self._mqtt_client = mqtt_client
-        self._mqtt_topic = mqtt_topic
+    @property
+    def mqtt_topic(self):
+        return f'bedjet/{self.mac}'
 
-        self.is_connected = BleakClient.is_connected
-
-    def publish_config(self):
+    async def publish_config(self, mqtt):
         config = {
             "unique_id": self.unique_id,
             "name": self.name,
@@ -115,9 +70,9 @@ class BedJet():
             "fan_mode_command_topic": f"{self.mqtt_topic}/fan-mode/set",
             "fan_mode_state_topic": f"{self.mqtt_topic}/fan-mode/state",
             "availability_topic": f"{self.mqtt_topic}/available/state"
-        } if self.mqtt_topic else {}
-        asyncio.create_task(self.publish_mqtt(
-            f'homeassistant/climate/{self.unique_id}/config', json.dumps(config)))
+        }
+        await mqtt.publish(f'homeassistant/climate/{self.unique_id}/config',
+                           payload=json.dumps(config), qos=1, retain=True)
 
     def state_attr(self, attr: str) -> Union[int, str, datetime]:
         return self.state.get(attr)
@@ -127,18 +82,7 @@ class BedJet():
             return
 
         self._state[attr] = value
-
-        if self.should_publish_to_mqtt:
-            self.publish_state(attr)
-
-    def publish_state(self, attr):
-        topic = attr.replace('_', '-')
-        state = self.state_attr(attr)
-
-        if isinstance(state, datetime):
-            state = state.isoformat()
-
-        asyncio.create_task(self.publish_mqtt_state(topic, state))
+        self._changed.set()
 
     @property
     def name(self):
@@ -185,18 +129,6 @@ class BedJet():
         return self.state_attr('preset_mode')
 
     @ property
-    def client(self):
-        return self._client
-
-    @ property
-    def mqtt_client(self):
-        return self._mqtt_client
-
-    @ property
-    def mqtt_topic(self):
-        return self._mqtt_topic
-
-    @ property
     def fan_mode(self) -> str:
         return self.state_attr('fan_mode')
 
@@ -206,11 +138,7 @@ class BedJet():
 
     @ property
     def is_connected(self):
-        return self.state_attr('available') == 'online'
-
-    @ property
-    def should_publish_to_mqtt(self):
-        return self.mqtt_client and self.mqtt_topic
+        return self.ready_since is not None and self._client.is_connected
 
     @ current_temperature.setter
     def current_temperature(self, value: int):
@@ -247,124 +175,84 @@ class BedJet():
     def preset_mode(self, value: str):
         self.set_state_attr('preset_mode', value)
 
-    @ client.setter
-    def client(self, value):
-        self._client = value
-
-    @ mqtt_client.setter
-    def mqtt_client(self, value):
-        self._mqtt_client = value
-        self.publish_config()
-        self.publish_all_attributes()
-
-    @ mqtt_topic.setter
-    def mqtt_topic(self, value):
-        self._mqtt_topic = value
-
-    def publish_all_attributes(self):
-        for attr in self.state.keys():
-            self.publish_state(attr)
-
     @ last_seen.setter
     def last_seen(self, value: datetime):
         self.set_state_attr('last_seen', value)
 
-    @ is_connected.setter
-    def is_connected(self, value: bool):
-        self.set_state_attr('available', 'online' if value else 'offline')
-
-    async def _attempt_cache_reset_and_reconnect(self):
-        self.is_connected = False
-
-        success = await BedJet.reset_bluetooth_cache()
-        if not success:
-            logger.error(f'Cache reset failed or on cooldown for {self.mac}.')
-            return False
-
-        try:
-            device = await BleakScanner.find_device_by_address(self.mac, timeout=15)
-            if device is None:
-                logger.error(f'Could not rediscover {self.mac} after cache reset.')
-                return False
-
-            try:
-                await self._client.disconnect()
-            except Exception:
-                pass
-
-            self._client = BleakClient(device, disconnected_callback=self.on_disconnect)
-            await self.client.connect()
-            self.is_connected = self.client.is_connected
-
-            if self.is_connected and list(self.client.services):
-                logger.info(f'Reconnected to {self.mac} after cache reset.')
-                return True
-            else:
-                logger.error(f'Reconnected to {self.mac} but services still empty.')
-                return False
-        except Exception as e:
-            logger.error(f'Recovery reconnect failed for {self.mac}: {e}')
-            return False
-
-    async def connect(self, max_retries=10):
-        reconnect_interval = 3
-
-        if self.client.is_connected:
-            self.is_connected = self.client.is_connected
-            logger.info(f'Already connected to {self.mac}.')
-            return
-
-        for i in range(0, max_retries):
-            try:
-                logger.info(f'Attempting to connect to {self.mac}.')
-                await self.client.connect()
-                self.is_connected = self.client.is_connected
-
-            except BleakError as error:
-                backoff_seconds = (i+1) * reconnect_interval
-                logger.error(
-                    f'Error "{error}". Retrying in {backoff_seconds} seconds.')
-
-                try:
-                    logger.info(f'Attempting to disconnect from {self.mac}.')
-                    await self.client.disconnect()
-                except BleakError as error:
-                    logger.error(f'Error "{error}".')
-                await asyncio.sleep(backoff_seconds)
-
-            if self.is_connected:
-                if not list(self.client.services):
-                    logger.warning(f'Connected to {self.mac} but no GATT services — cache corruption.')
-                    success = await self._attempt_cache_reset_and_reconnect()
-                    if not success:
-                        self.is_connected = False
-                        raise Exception(f'GATT cache corruption for {self.mac} and reset failed.')
-                logger.info(f'Connected to {self.mac}.')
-                return
-
-        if not self.is_connected:
-            logger.error(
-                f'Failed to connect to {self.mac} after {max_retries} attempts.')
-            raise Exception(
-                f'Failed to connect to {self.mac} after {max_retries} attempts.')
-
-    async def connect_and_subscribe(self, max_retries=10):
-        await self.connect(max_retries)
-        await self.subscribe(max_retries)
+    def _offline(self):
+        self.ready_since = None
+        self._state = BedJetState()
+        self._changed.set()
 
     def on_disconnect(self, client):
-        if getattr(self, '_intentional_disconnect', False):
-            self._intentional_disconnect = False
+        # BlueZ can signal disconnect even during connect or cleanup.
+        if client is not self._client or self._disconnected.is_set():
             return
-        if BedJet._cache_reset_in_progress:
-            return
-        self.is_connected = False
-        logger.warning(f'Disconnected from {self.mac}.')
-        asyncio.create_task(self.connect_and_subscribe())
+        logger.warning('Disconnected from %s', self.mac)
+        self._offline()
+        self._disconnected.set()
+        self._first_state.set()  # also wake a pending subscription
 
-    async def disconnect(self):
-        self._intentional_disconnect = True
-        await self.client.disconnect()
+    def _notification(self, client, characteristic, value):
+        if client is not self._client or self._disconnected.is_set():
+            return
+        if len(value) < 15:
+            return
+        try:
+            self.handle_data(characteristic, value)
+        except KeyError:
+            # Unknown preset. Do not declare this session ready.
+            return
+        self._first_state.set()
+
+    async def _session(self, device):
+        self._disconnected.clear()
+        self._first_state.clear()
+        client = self._client = BleakClient(device, disconnected_callback=self.on_disconnect)
+        try:
+            await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
+            if self._disconnected.is_set() or not client.is_connected:
+                return
+            if not list(client.services):
+                raise BleakError('No GATT services')
+            await asyncio.wait_for(client.start_notify(
+                BEDJET_SUBSCRIPTION_UUID,
+                lambda char, data: self._notification(client, char, data)
+            ), BLE_TIMEOUT)
+            await asyncio.wait_for(self._first_state.wait(), FIRST_STATE_TIMEOUT)
+            if self._disconnected.is_set() or not client.is_connected:
+                return
+            self.ready_since = time.monotonic()
+            self._changed.set()
+            logger.info('Subscribed to %s and received state', self.mac)
+            await self._disconnected.wait()
+            return True
+        finally:
+            self._client = None
+            self._offline()
+            try:
+                await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
+            except Exception as error:
+                logger.warning('BLE cleanup failed for %s: %r', self.mac, error)
+
+    async def maintain(self, device=None):
+        """One owner per MAC, from startup through shutdown."""
+        delay = RETRY_MIN
+        while True:
+            try:
+                if device is None:
+                    device = await asyncio.wait_for(
+                        BleakScanner.find_device_by_address(self.mac, timeout=15), BLE_TIMEOUT)
+                if device is None:
+                    raise BleakError('Device not found')
+                if await self._session(device):
+                    delay = RETRY_MIN
+            except Exception as error:
+                logger.warning('BLE session failed for %s: %r', self.mac, error)
+            device = None
+            logger.info('Rediscovering %s in %ds', self.mac, delay)
+            await asyncio.sleep(delay)
+            delay = min(RETRY_MAX, delay * 2)
 
     def handle_data(self, characteristic, value):
         def get_current_temperature(value):
@@ -408,63 +296,26 @@ class BedJet():
 
             return PRESET_TO_HVAC[get_preset_mode(value)]
 
+        hvac_mode = get_hvac_mode(value)
         self.current_temperature = get_current_temperature(value)
         self.target_temperature = get_target_temperature(value)
         self.time = get_time(value)
         self.timestring = get_timestring(value)
         self.fan_pct = get_fan_pct(value)
-        self.hvac_mode = get_hvac_mode(value)
+        self.hvac_mode = hvac_mode
         self.preset_mode = get_preset_mode(value)
         self.last_seen = datetime.now()
 
-    async def publish_mqtt_state(self, attribute, value):
-        payload = value.encode() if not isinstance(value, int) else value
-        await self.mqtt_client.publish(f'{self.mqtt_topic}/{attribute}/state', payload=payload, qos=1, retain=True)
-
-    async def publish_mqtt(self, topic, payload):
-        await self.mqtt_client.publish(topic, payload=payload, qos=1, retain=True)
-
-    async def subscribe(self, max_retries=10):
-        reconnect_interval = 3
-        is_subscribed = False
-        cache_reset_attempted = False
-        if not self.client.is_connected:
-            await self.connect()
-
-        for i in range(0, max_retries):
-            try:
-                logger.info(
-                    f'Attempting to subscribe to notifications from {self.mac} on {BEDJET_SUBSCRIPTION_UUID}.')
-                await self._client.start_notify(
-                    BEDJET_SUBSCRIPTION_UUID, callback=self.handle_data)
-                is_subscribed = True
-                logger.info(
-                    f'Subscribed to {self.mac} on {BEDJET_SUBSCRIPTION_UUID}.')
-                break
-            except BleakError as error:
-                backoff_seconds = (i+1) * reconnect_interval
-
-                if 'could not be found' in str(error) and not cache_reset_attempted:
-                    cache_reset_attempted = True
-                    logger.warning(f'Characteristic not found — attempting cache reset.')
-                    success = await self._attempt_cache_reset_and_reconnect()
-                    if success:
-                        continue
-
-                logger.error(
-                    f'Error "{error}". Retrying in {backoff_seconds} seconds.')
-
-                await asyncio.sleep(backoff_seconds)
-
-        if not is_subscribed:
-            logger.error(
-                f'Failed to subscribe to {self.mac} on {BEDJET_SUBSCRIPTION_UUID} after {max_retries} attempts.')
-            raise Exception(
-                f'Failed to subscribe to {self.mac} on {BEDJET_SUBSCRIPTION_UUID} after {max_retries} attempts.')
-
     async def send_command(self, command):
-        if self.is_connected:
-            return await self._client.write_gatt_char(BEDJET_COMMAND_UUID, command)
+        client = self._client
+        if not self.is_connected:
+            return
+        try:
+            await asyncio.wait_for(client.write_gatt_char(BEDJET_COMMAND_UUID, command),
+                                   BLE_TIMEOUT)
+        except Exception as error:
+            logger.warning('BLE write failed for %s, dropping command: %r', self.mac, error)
+            self.on_disconnect(client)
 
     async def set_mode(self, mode):
         return await self.send_command([0x01, mode])
@@ -489,8 +340,10 @@ class BedJet():
         await self.send_command([0x03, temp_byte])
 
     async def set_hvac_mode(self, hvac_mode):
+        client = self._client
         await self.set_mode(BEDJET_COMMANDS.get(hvac_mode))
-        await self.set_time(600)
+        if client is self._client and self.is_connected:
+            await self.set_time(600)
 
     async def set_preset_mode(self, preset_mode):
         await self.set_mode(BEDJET_COMMANDS.get(preset_mode))

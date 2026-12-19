@@ -7,22 +7,40 @@ Bridges a BedJet V3 over Bluetooth Low Energy to MQTT for Home Assistant.
 ### Prerequisites
 
 ```bash
-pip3 install bleak asyncio-mqtt
+pip3 install bleak==1.1.1 asyncio-mqtt==0.12.1 paho-mqtt==1.6.1
 ```
 
 ### Configuration
 
 Copy `sample_config.py` to `config.py` and fill in your MQTT broker details and BedJet MAC address(es).
 
-### Sudoers entry for automatic Bluetooth recovery
+### BLE recovery
 
-The service can automatically detect and recover from BlueZ GATT cache corruption (a known issue on Raspberry Pi). This requires passwordless sudo access to the `reset_bluetooth.sh` helper script:
+Set `MAC_ADDRESSES` to the devices the bridge should manage. Earlier
+versions ignored this list, so check it before upgrading. With an empty
+list or only blank entries, the bridge scans for `BEDJET_V3` until at
+least one device is found. Explicit addresses let it report each device
+offline even if it is absent at startup.
 
-```bash
-chmod +x /home/pi/bedjet-mqtt/reset_bluetooth.sh
-sudo bash -c 'echo "pi ALL=(root) NOPASSWD: /home/pi/bedjet-mqtt/reset_bluetooth.sh" > /etc/sudoers.d/bedjet-bluetooth-reset'
-sudo chmod 440 /etc/sudoers.d/bedjet-bluetooth-reset
-```
+Each address has a single connection loop. After a drop or failed setup
+the bridge waits 3, 6, 12, 24, 48, then 60 seconds between attempts,
+rescanning for the address and creating a fresh client each time. It
+continues at 60 seconds until a subscription succeeds and a valid state
+arrives. If no first state arrives within 60 seconds, it retries. Scans,
+connections and cleanup take additional time. The bridge no longer runs
+`reset_bluetooth.sh` or requires sudo for recovery.
+
+While MQTT is connected, the heartbeat continues during BLE outages.
+The bridge publishes fresh state before marking a device online. It
+ignores retained commands and commands received before this session
+was ready. Recovery never sends or retries a device command.
+
+### Offline tests
+
+Run `python3 -B -m unittest -v` from the project directory with the
+dependencies above. The tests simulate BLE and MQTT, including startup,
+duplicate disconnects, prolonged absence, delayed publishes and shutdown.
+They do not load the local configuration or connect to a device or broker.
 
 ### Systemd service
 
