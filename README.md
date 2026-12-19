@@ -12,15 +12,14 @@ pip3 install bleak==1.1.1 asyncio-mqtt==0.12.1 paho-mqtt==1.6.1
 
 ### Configuration
 
-Copy `sample_config.py` to `config.py` and fill in your MQTT broker details and BedJet MAC address(es).
+Copy `sample_config.py` to `config.py` and fill in your MQTT broker details.
 
 ### BLE recovery
 
-Set `MAC_ADDRESSES` to the devices the bridge should manage. Earlier
-versions ignored this list, so check it before upgrading. With an empty
-list or only blank entries, the bridge scans for `BEDJET_V3` until at
-least one device is found. Explicit addresses let it report each device
-offline even if it is absent at startup.
+At startup the bridge scans for devices advertising as `BEDJET_V3`.
+It retries until at least one is found, then manages each distinct
+BedJet from that scan. No addresses need to be configured. Any old
+`MAC_ADDRESSES` setting is ignored.
 
 Each address has a single connection loop. After a drop or failed setup
 the bridge waits 3, 6, 12, 24, 48, then 60 seconds between attempts,

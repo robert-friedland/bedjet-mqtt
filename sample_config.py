@@ -4,7 +4,3 @@ MQTT = {
     'password': '',
     'port': 1883
 }
-
-MAC_ADDRESSES = [
-    ''
-]
