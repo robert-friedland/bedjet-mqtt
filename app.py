@@ -1,10 +1,46 @@
 from asyncio_mqtt import Client, MqttError, Will
-from bedjet import BedJet
-from config import MQTT
+from bleak import BleakScanner
+from bedjet import BedJet, BLE_TIMEOUT, RETRY_MIN, RETRY_MAX
 from datetime import datetime, timezone
 import asyncio
+import config
 import json
 import logging
+import signal
+
+
+async def supervise(*workers):
+    """End the group when one worker exits, including on MQTT errors."""
+    tasks = [asyncio.create_task(worker) for worker in workers]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def maintain_bedjets(bedjets, changed):
+    devices = {}
+    delay = RETRY_MIN
+    # With no configured addresses, preserve discovery by advertised name.
+    while not bedjets:
+        try:
+            found = await asyncio.wait_for(BleakScanner.discover(), BLE_TIMEOUT)
+            devices = {d.address.lower(): d for d in found if d.name == 'BEDJET_V3'}
+        except Exception as error:
+            logging.warning('BLE scan failed: %r', error)
+        if devices:
+            bedjets.update({mac: BedJet(mac, changed) for mac in devices})
+            changed.set()
+            break
+        logging.info('No BedJet found, scanning again in %ds', delay)
+        await asyncio.sleep(delay)
+        delay = min(RETRY_MAX, delay * 2)
+
+    await supervise(*(b.maintain(devices.get(mac)) for mac, b in bedjets.items()))
 
 
 async def heartbeat(client, bedjets, interval=30):
@@ -17,72 +53,106 @@ async def heartbeat(client, bedjets, interval=30):
         await asyncio.sleep(interval)
 
 
-async def run(bedjets):
+async def publish_states(client, bedjets, changed):
+    # Serialize retained updates and coalesce changes while waiting for MQTT.
+    previous = {}
+    changed.set()
+    while True:
+        await changed.wait()
+        changed.clear()
+        for mac, bedjet in list(bedjets.items()):
+            if mac not in previous:
+                await bedjet.publish_config(client)
+            session = bedjet.ready_since
+            state = dict(bedjet.state) if bedjet.is_connected else {}
+            # Publish availability last, after a fresh snapshot for each session.
+            state['available'] = 'online' if bedjet.is_connected else 'offline'
+            last_session, last_state = previous.get(mac, (None, {}))
+            for attr, value in state.items():
+                if session != bedjet.ready_since:
+                    # A disconnect or recovery occurred while awaiting an ACK.
+                    break
+                if session == last_session and last_state.get(attr) == value:
+                    continue
+                if isinstance(value, datetime):
+                    value = value.isoformat()
+                topic = attr.replace('_', '-')
+                await client.publish(f'{bedjet.mqtt_topic}/{topic}/state',
+                                     payload=value, qos=1, retain=True)
+            previous[mac] = session, state
+
+
+async def commands(messages, bedjets):
+    async for message in messages:
+        _, mac, command, _ = message.topic.split('/')
+        bedjet = bedjets.get(mac)
+        # Paho timestamps incoming messages on the monotonic clock, before
+        # asyncio-mqtt queues them. Drop anything from before this BLE session.
+        if (message.retain or not bedjet or not bedjet.is_connected
+                or message.timestamp < bedjet.ready_since):
+            continue
+        value = message.payload.decode()
+        if command == 'hvac-mode':
+            await bedjet.set_hvac_mode(value)
+        elif command == 'target-temperature':
+            await bedjet.set_temperature(value)
+        elif command == 'fan-mode':
+            await bedjet.set_fan_mode(value)
+
+
+OFFLINE = json.dumps({"ts": None, "bedjets_connected": 0}).encode()
+
+
+async def run(bedjets, changed):
+    mqtt = config.MQTT
     async with Client(
-        MQTT['host'],
-        port=MQTT.get('port', 1883),
-        username=MQTT['username'],
-        password=MQTT['password'],
-        will=Will('bedjet/heartbeat',
-                  payload=json.dumps({"ts": None, "bedjets_connected": 0}).encode(),
-                  qos=1,
-                  retain=True)
+        mqtt['host'],
+        port=mqtt.get('port', 1883),
+        username=mqtt['username'],
+        password=mqtt['password'],
+        will=Will('bedjet/heartbeat', payload=OFFLINE, qos=1, retain=True)
     ) as client:
-        for mac, bedjet in bedjets.items():
-            bedjet.mqtt_client = client
-
         async with client.filtered_messages('bedjet/+/+/set') as messages:
-            await client.subscribe('bedjet/#')
-            heartbeat_task = asyncio.create_task(heartbeat(client, bedjets))
+            await client.subscribe('bedjet/+/+/set')
             try:
-                async for message in messages:
-                    splittopic = message.topic.split('/')
-                    mac = splittopic[1]
-                    command_type = splittopic[2]
-                    command_value = message.payload.decode()
-                    bedjet = bedjets.get(mac)
-
-                    if not bedjet:
-                        continue
-
-                    if command_type == 'hvac-mode':
-                        await bedjet.set_hvac_mode(command_value)
-
-                    if command_type == 'target-temperature':
-                        await bedjet.set_temperature(command_value)
-
-                    if command_type == 'fan-mode':
-                        await bedjet.set_fan_mode(command_value)
-            finally:
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except (asyncio.CancelledError, MqttError):
-                    pass
+                await supervise(heartbeat(client, bedjets),
+                                publish_states(client, bedjets, changed),
+                                commands(messages, bedjets))
+            except asyncio.CancelledError:
+                for bedjet in bedjets.values():
+                    await client.publish(f'{bedjet.mqtt_topic}/available/state',
+                                         payload='offline', qos=1, retain=True)
+                await client.publish('bedjet/heartbeat', payload=OFFLINE, qos=1, retain=True)
+                raise
 
 
-async def connect_bedjets():
-    bedjets = {}
-    bedjet_arr = await BedJet.discover()
-    for bedjet in bedjet_arr:
-        bedjets[bedjet.mac] = bedjet
-        bedjet.mqtt_topic = f'bedjet/{bedjet.mac}'
-        await bedjet.connect_and_subscribe()
-
-    return bedjets
+async def mqtt_loop(bedjets, changed):
+    while True:
+        try:
+            # Keep cancellation of this loop independent of broker errors
+            # raised by the MQTT context manager during shutdown.
+            await supervise(run(bedjets, changed))
+        except MqttError as error:
+            logging.error('MQTT error %s, reconnecting in 3s', error)
+        await asyncio.sleep(3)
 
 
 async def main():
-    reconnect_interval = 3
-    bedjets = await connect_bedjets()
-    while True:
-        try:
-            await run(bedjets)
-        except MqttError as error:
-            logging.error(
-                f'Error "{error}". Reconnecting in {reconnect_interval} seconds.')
-        finally:
-            await asyncio.sleep(reconnect_interval)
+    changed = asyncio.Event()
+    addresses = {mac.strip().lower() for mac in getattr(config, 'MAC_ADDRESSES', [])}
+    bedjets = {mac: BedJet(mac, changed) for mac in addresses if mac}
+    await supervise(maintain_bedjets(bedjets, changed), mqtt_loop(bedjets, changed))
 
 
-asyncio.run(main())
+async def service():
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, asyncio.current_task().cancel)
+    try:
+        await main()
+    except asyncio.CancelledError:
+        pass
+
+
+if __name__ == '__main__':
+    asyncio.run(service())
