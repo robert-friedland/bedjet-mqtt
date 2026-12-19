@@ -17,13 +17,20 @@ Copy `sample_config.py` to `config.py` and fill in your MQTT broker details.
 ### BLE recovery
 
 At startup the bridge scans for devices advertising as `BEDJET_V3`.
-It retries until at least one is found, then manages each distinct
-BedJet from that scan. No addresses need to be configured. Any old
-`MAC_ADDRESSES` setting is ignored.
+On Linux it also checks for an existing BlueZ connection on the default
+adapter. A BedJet can stop advertising while connected across a process
+restart. The bridge reuses a resolved, idle link only when its name,
+BedJet service, status notifications and command characteristic match.
+A cached value cannot mark it online. A new notification must arrive.
+No addresses need to be configured. Any old `MAC_ADDRESSES` setting is ignored.
+
+The connected-device lookup uses the BlueZ object map in Bleak 1.1.1.
+Run the offline Linux tests before upgrading Bleak. If the lookup is
+unavailable the bridge can still discover advertising devices.
 
 Each address has a single connection loop. After a drop or failed setup
 the bridge waits 3, 6, 12, 24, 48, then 60 seconds between attempts,
-rescanning for the address and creating a fresh client each time. It
+checking for an existing link before rescanning for the same address. It
 continues at 60 seconds until a subscription succeeds and a valid state
 arrives. If no first state arrives within 60 seconds, it retries. Scans,
 connections and cleanup take additional time. The bridge no longer runs
