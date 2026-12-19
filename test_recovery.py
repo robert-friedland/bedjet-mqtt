@@ -15,7 +15,7 @@ from bleak import BleakError
 from paho.mqtt.client import MQTTMessage
 
 import bedjet
-from const import BEDJET_COMMAND_UUID, BEDJET_SUBSCRIPTION_UUID
+from const import BEDJET_COMMAND_UUID, BEDJET_SUBSCRIPTION_UUID, BEDJET_SERVICE_UUID
 
 MAC = 'aa:bb:cc:dd:ee:ff'
 TOPIC = f'bedjet/{MAC}'
@@ -33,6 +33,16 @@ def packet():
     data[10] = 10
     data[13:15] = [0x14, 0x50]
     return data
+
+
+def simulated_service(uuid):
+    if uuid != BEDJET_SERVICE_UUID:
+        return None
+    chars = {
+        BEDJET_SUBSCRIPTION_UUID: SimpleNamespace(properties=['notify']),
+        BEDJET_COMMAND_UUID: SimpleNamespace(properties=['write']),
+    }
+    return SimpleNamespace(get_characteristic=chars.get)
 
 
 class Radio:
@@ -76,7 +86,8 @@ class Radio:
         radio = self
 
         class Client:
-            services = [] if device.result == 'empty' else [1]
+            services = SimpleNamespace(get_service=(lambda _: None) if device.result == 'empty'
+                                       else simulated_service)
             is_connected = False
             callback = None
             closed = False
@@ -178,6 +189,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.broker = Broker()
         for mock in (
             patch.object(CONFIG, 'MAC_ADDRESSES', addresses),
+            patch.object(bedjet, '_bluez_manager', return_value=SimpleNamespace(
+                _properties={}, get_default_adapter=lambda: '/org/bluez/hci0')),
             patch.object(app, 'Client', return_value=self.broker),
             patch.object(app, 'BleakScanner', self.radio),
             patch.object(bedjet, 'BleakScanner', self.radio),
@@ -381,6 +394,7 @@ class EntryPoint(unittest.TestCase):
         broker.publish = publish
         with patch.dict(sys.modules, config=CONFIG), \
                 patch('asyncio_mqtt.Client', return_value=broker), \
+                patch.object(bedjet, '_connected_devices', return_value={}), \
                 patch('bleak.BleakScanner', radio), \
                 patch.object(bedjet, 'BleakScanner', radio), \
                 patch.object(bedjet, 'BleakClient', radio.client), \

@@ -1,6 +1,6 @@
 from asyncio_mqtt import Client, MqttError, Will
 from bleak import BleakScanner
-from bedjet import BedJet, BLE_TIMEOUT, RETRY_MIN, RETRY_MAX
+from bedjet import BedJet, already_connected, connected_bedjets, BLE_TIMEOUT, RETRY_MIN, RETRY_MAX
 from datetime import datetime, timezone
 import asyncio
 import config
@@ -29,9 +29,13 @@ async def maintain_bedjets(bedjets, changed):
     while not devices:
         try:
             found = await asyncio.wait_for(BleakScanner.discover(), BLE_TIMEOUT)
-            devices = {d.address.lower(): d for d in found if d.name == 'BEDJET_V3'}
+            devices = {d.address.lower(): d for d in found
+                       if d.name == 'BEDJET_V3' and not already_connected(d)}
         except Exception as error:
             logging.warning('BLE scan failed: %r', error)
+        # A BedJet can stay connected to BlueZ across process restarts
+        # and stop advertising. Merge by address to keep a single owner.
+        devices.update(await connected_bedjets())
         if devices:
             bedjets.update({mac: BedJet(mac, changed) for mac in devices})
             changed.set()

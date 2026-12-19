@@ -1,8 +1,11 @@
 from bleak import BleakClient, BleakError, BleakScanner
-from const import BEDJET_COMMAND_UUID, BEDJET_SUBSCRIPTION_UUID, BEDJET_COMMANDS, BEDJET_FAN_MODES
+from bleak.backends.device import BLEDevice
+from const import (BEDJET_SERVICE_UUID, BEDJET_COMMAND_UUID, BEDJET_SUBSCRIPTION_UUID,
+                   BEDJET_COMMANDS, BEDJET_FAN_MODES)
 from datetime import datetime
 import asyncio
 import time
+import sys
 from typing import TypedDict, Union
 import logging
 import json
@@ -35,6 +38,71 @@ RETRY_MIN = 3
 RETRY_MAX = 60
 BLE_TIMEOUT = 20
 FIRST_STATE_TIMEOUT = 60
+
+
+def bedjet_status(services):
+    """Only use the BedJet status and command characteristics on the same service."""
+    service = services.get_service(BEDJET_SERVICE_UUID)
+    if service is None:
+        return None
+    status = service.get_characteristic(BEDJET_SUBSCRIPTION_UUID)
+    command = service.get_characteristic(BEDJET_COMMAND_UUID)
+    if status is None or not {'notify', 'indicate'}.intersection(status.properties):
+        return None
+    if command is None or not {'write', 'write-without-response'}.intersection(command.properties):
+        return None
+    return status
+
+
+def already_connected(device):
+    # A scan can also report a live link. Route those through the same
+    # checks so a scan result cannot bypass the busy-device guard.
+    details = getattr(device, 'details', None)
+    return (sys.platform == 'linux' and isinstance(details, dict)
+            and details.get('props', {}).get('Connected', False))
+
+
+async def _bluez_manager():
+    from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+    return await get_global_bluez_manager()
+
+
+async def _connected_devices(mac):
+    manager = await _bluez_manager()
+    adapter = manager.get_default_adapter()
+    devices = {}
+    # Bleak 1.1.1 has no public enumeration of existing links. Use its live
+    # BlueZ object map, never a saved address or a cached GATT collection.
+    for path, interfaces in list(manager._properties.items()):
+        props = interfaces.get('org.bluez.Device1')
+        if not props or props.get('Adapter') != adapter or props.get('Name') != 'BEDJET_V3':
+            continue
+        address = props.get('Address')
+        if not address or (mac is not None and address.lower() != mac):
+            continue
+        if not props.get('Connected') or not props.get('ServicesResolved') or props.get('Blocked'):
+            continue
+        try:
+            services = await manager.get_services(path, use_cached=False, requested_services=None)
+            status = bedjet_status(services)
+        except BleakError as error:
+            logger.warning('BlueZ service lookup failed for %s: %r', address, error)
+            continue
+        if status is None or status.obj[1].get('Notifying') or not manager.is_connected(path):
+            continue
+        # Passing the BlueZ path lets Bleak attach without scanning or calling Connect.
+        devices[address.lower()] = BLEDevice(address, props['Name'], {'path': path, 'props': props})
+    return devices
+
+
+async def connected_bedjets(mac=None):
+    if sys.platform != 'linux':
+        return {}
+    try:
+        return await asyncio.wait_for(_connected_devices(mac), timeout=5)
+    except Exception as error:
+        logger.warning('Cannot check existing BlueZ connections: %r', error)
+        return {}
 
 
 class BedJet:
@@ -213,8 +281,8 @@ class BedJet:
             await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
             if self._disconnected.is_set() or not client.is_connected:
                 return
-            if not list(client.services):
-                raise BleakError('No GATT services')
+            if bedjet_status(client.services) is None:
+                raise BleakError('Missing BedJet service or characteristics')
             await asyncio.wait_for(client.start_notify(
                 BEDJET_SUBSCRIPTION_UUID,
                 lambda char, data: self._notification(client, char, data)
@@ -241,8 +309,12 @@ class BedJet:
         while True:
             try:
                 if device is None:
+                    device = (await connected_bedjets(self.mac)).get(self.mac)
+                if device is None:
                     device = await asyncio.wait_for(
                         BleakScanner.find_device_by_address(self.mac, timeout=15), BLE_TIMEOUT)
+                    if device is not None and already_connected(device):
+                        device = (await connected_bedjets(self.mac)).get(self.mac)
                 if device is None:
                     raise BleakError('Device not found')
                 if await self._session(device):
