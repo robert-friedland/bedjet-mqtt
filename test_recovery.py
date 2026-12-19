@@ -20,7 +20,7 @@ from const import BEDJET_COMMAND_UUID, BEDJET_SUBSCRIPTION_UUID
 MAC = 'aa:bb:cc:dd:ee:ff'
 TOPIC = f'bedjet/{MAC}'
 CONFIG = SimpleNamespace(MQTT=dict(host='unused', username=None, password=None),
-                         MAC_ADDRESSES=[MAC.upper(), MAC])
+                         MAC_ADDRESSES=['00:00:00:00:00:01'])
 with patch.dict(sys.modules, config=CONFIG):
     import app
 
@@ -56,6 +56,9 @@ class Radio:
 
     async def find_device_by_address(self, mac, timeout):
         assert mac == MAC
+        return self.scan(mac)
+
+    def scan(self, mac):
         self.scans.append(mac)
         result = self.outcomes.pop(0) if self.outcomes else 'ok'
         if result == 'missing':
@@ -65,8 +68,9 @@ class Radio:
         return SimpleNamespace(name='BEDJET_V3', address=MAC.upper(), result=result)
 
     async def discover(self):
-        device = await self.find_device_by_address(MAC, 5)
-        return [device] if device else []
+        device = self.scan(None)
+        other = SimpleNamespace(name='OTHER', address='00:00:00:00:00:01')
+        return [other, device, device] if device else [other]
 
     def client(self, device, disconnected_callback):
         radio = self
@@ -237,6 +241,17 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.radio.delays[-1], 3)
         self.assertEqual(self.broker.connections, 1)
 
+    async def test_ignore_saved_addresses_and_recover_only_discovered_device(self):
+        await self.start('ok', 'missing', 'ok')
+        await self.until(lambda: 'online' in self.broker.states())
+        self.assertEqual(self.radio.scans, [None])
+        self.assertEqual(len(self.radio.clients), 1)
+        self.radio.clients[0].drop()
+        await self.until(lambda: self.broker.states().count('online') == 2)
+        self.assertEqual(self.radio.scans, [None, MAC, MAC])
+        self.assertEqual(self.radio.peak, 1)
+        self.assertEqual(self.radio.writes, [])
+
     async def test_startup_no_advertisers_then_discovery(self):
         await self.start('scan-error', 'missing', 'missing', 'ok', addresses=[''])
         await self.until(lambda: 'online' in self.broker.states())
@@ -257,7 +272,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: 'online' in self.broker.states())
         self.broker.messages.put_nowait(MqttError('broker lost'))
         await self.until(lambda: self.broker.states().count('online') == 2)
-        self.assertEqual(self.radio.scans, [MAC])
+        self.assertEqual(self.radio.scans, [None])
         self.assertEqual(self.broker.counts(), [0, 1])
         self.broker.command()
         self.broker.command('fan-mode', 'medium')
@@ -303,7 +318,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             self.task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(self.task, 1)
-        self.assertEqual(self.radio.scans, [MAC])
+        self.assertEqual(self.radio.scans, [None])
         self.assertEqual(self.broker.states()[-1], 'offline')
 
     async def test_shutdown_with_failed_offline_publish(self):
@@ -366,6 +381,7 @@ class EntryPoint(unittest.TestCase):
         broker.publish = publish
         with patch.dict(sys.modules, config=CONFIG), \
                 patch('asyncio_mqtt.Client', return_value=broker), \
+                patch('bleak.BleakScanner', radio), \
                 patch.object(bedjet, 'BleakScanner', radio), \
                 patch.object(bedjet, 'BleakClient', radio.client), \
                 patch('asyncio.SelectorEventLoop.add_signal_handler',

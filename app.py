@@ -25,8 +25,8 @@ async def supervise(*workers):
 async def maintain_bedjets(bedjets, changed):
     devices = {}
     delay = RETRY_MIN
-    # With no configured addresses, preserve discovery by advertised name.
-    while not bedjets:
+    # Discover by name at startup. Only recovery uses the learned address.
+    while not devices:
         try:
             found = await asyncio.wait_for(BleakScanner.discover(), BLE_TIMEOUT)
             devices = {d.address.lower(): d for d in found if d.name == 'BEDJET_V3'}
@@ -40,7 +40,7 @@ async def maintain_bedjets(bedjets, changed):
         await asyncio.sleep(delay)
         delay = min(RETRY_MAX, delay * 2)
 
-    await supervise(*(b.maintain(devices.get(mac)) for mac, b in bedjets.items()))
+    await supervise(*(bedjets[mac].maintain(device) for mac, device in devices.items()))
 
 
 async def heartbeat(client, bedjets, interval=30):
@@ -139,8 +139,7 @@ async def mqtt_loop(bedjets, changed):
 
 async def main():
     changed = asyncio.Event()
-    addresses = {mac.strip().lower() for mac in getattr(config, 'MAC_ADDRESSES', [])}
-    bedjets = {mac: BedJet(mac, changed) for mac in addresses if mac}
+    bedjets = {}
     await supervise(maintain_bedjets(bedjets, changed), mqtt_loop(bedjets, changed))
 
 
